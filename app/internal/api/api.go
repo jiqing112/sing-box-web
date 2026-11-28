@@ -83,6 +83,11 @@ type Server struct {
 	// dnsNote 记录最近一次「本机 DNS 端口被占用」的提示，避免每次渲染都刷同一条日志。
 	dnsMu   sync.Mutex
 	dnsNote string
+
+	// 带宽测速进度（当前测试节点/完成数/总数）：前端轮询 /nodes/speed/status
+	// 在节点表上做动态特效。
+	speedMu   sync.Mutex
+	speedProg SpeedProg
 }
 
 // logDNSNote 只在提示内容变化时打一次日志：渲染会被订阅刷新等操作反复触发，
@@ -208,6 +213,7 @@ func (s *Server) Router(static http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/v1/nodes", s.auth(s.listNodes))
 	mux.HandleFunc("POST /api/v1/nodes/delay", s.auth(s.delayNodes))
 	mux.HandleFunc("POST /api/v1/nodes/speed", s.auth(s.speedNodes))
+	mux.HandleFunc("GET /api/v1/nodes/speed/status", s.auth(s.speedStatus))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.auth(s.toggleNode))
 	mux.HandleFunc("GET /api/v1/settings/speedtest", s.auth(s.speedtestGet))
 	mux.HandleFunc("PUT /api/v1/settings/speedtest", s.auth(s.speedtestPut))

@@ -30,6 +30,14 @@ type apiError struct {
 	msg    string
 }
 
+// SpeedProg 带宽测速的实时进度。
+type SpeedProg struct {
+	Running bool   `json:"running"`
+	Current string `json:"current"`
+	Done    int    `json:"done"`
+	Total   int    `json:"total"`
+}
+
 type tagDelay struct {
 	Tag string `json:"tag"`
 	MS  int    `json:"ms"`
@@ -91,6 +99,16 @@ func (s *Server) speedNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	defer speedBusy.Store(false)
 
+	// 进度状态：前端轮询 /nodes/speed/status 在节点表上做动态特效
+	s.speedMu.Lock()
+	s.speedProg = SpeedProg{Running: true}
+	s.speedMu.Unlock()
+	defer func() {
+		s.speedMu.Lock()
+		s.speedProg = SpeedProg{}
+		s.speedMu.Unlock()
+	}()
+
 	out, aerr := s.speedTestImpl(r.Context(), in.Tags)
 	if aerr != nil {
 		writeErr(w, aerr.status, aerr.kind, aerr.msg)
@@ -129,6 +147,10 @@ func (s *Server) speedTestImpl(ctx context.Context, tagsIn []string) (any, *apiE
 		return nil, &apiError{502, "clash_error", "读取当前出口失败：" + perr.Error()}
 	}
 
+	s.speedMu.Lock()
+	s.speedProg.Total = len(tags)
+	s.speedMu.Unlock()
+
 	type spdResult struct {
 		Tag string `json:"tag"`
 		BPS int64  `json:"bps"`
@@ -136,6 +158,9 @@ func (s *Server) speedTestImpl(ctx context.Context, tagsIn []string) (any, *apiE
 	proxy := fmt.Sprintf("http://127.0.0.1:%d", mixedPort)
 	results := make([]spdResult, 0, len(tags))
 	for _, tag := range tags {
+		s.speedMu.Lock()
+		s.speedProg.Current = tag
+		s.speedMu.Unlock()
 		bps := int64(-1)
 		if s.clash.SelectProxy(ctx, group, tag) == nil {
 			pctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
@@ -149,6 +174,10 @@ func (s *Server) speedTestImpl(ctx context.Context, tagsIn []string) (any, *apiE
 			// 节点不在策略组里（未启用）或内核拒绝切换
 			s.store.SetSpeed(tag, -1)
 		}
+		s.speedMu.Lock()
+		s.speedProg.Done++
+		s.speedProg.Current = ""
+		s.speedMu.Unlock()
 		results = append(results, spdResult{Tag: tag, BPS: bps})
 	}
 	// 恢复原选择；原成员已失效（如刚被自动停用）时兜底切回 auto
@@ -161,6 +190,14 @@ func (s *Server) speedTestImpl(ctx context.Context, tagsIn []string) (any, *apiE
 		speedsAny[t] = v
 	}
 	return map[string]any{"results": results, "speeds": speedsAny}, nil
+}
+
+// speedStatus 带宽测速实时进度：{"running","current","done","total"}。
+func (s *Server) speedStatus(w http.ResponseWriter, r *http.Request) {
+	s.speedMu.Lock()
+	p := s.speedProg
+	s.speedMu.Unlock()
+	writeJSON(w, 200, p)
 }
 
 /* ------------------------------------------------------------ 测速设置 */
