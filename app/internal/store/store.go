@@ -28,6 +28,11 @@ type Store struct {
 	// engine 决定 config/template 的文件名（JSON 还是 YAML）。
 	// 单独存一份是为了让 ConfigPath() 不必再去拿 Settings() 的读锁。
 	engine string
+
+	// 带宽测速结果（tag -> bps/时间戳），持久化到 speeds.json。
+	// 与延迟缓存不同：带宽测速要临时切换出口、逐个串行跑，结果贵重，重启后保留。
+	speedsMu sync.RWMutex
+	speeds   map[string]model.SpeedResult
 }
 
 func Open(dir string) (*Store, error) {
@@ -77,8 +82,26 @@ func Open(dir string) (*Store, error) {
 	if s.settings.MixedListen == "" {
 		s.settings.MixedListen = "127.0.0.1"
 	}
+	if s.settings.UrltestIntervalMin <= 0 {
+		s.settings.UrltestIntervalMin = 10
+	}
+	if s.settings.UrltestTolerance <= 0 {
+		s.settings.UrltestTolerance = 50
+	}
+	if s.settings.SpeedTimeoutSec <= 0 {
+		s.settings.SpeedTimeoutSec = 10
+	}
+	if s.settings.SpeedTestURL == "" {
+		s.settings.SpeedTestURL = model.DefaultSpeedTestURL
+	}
 	if err := s.read(filepath.Join(dir, "subs.json"), &s.subs); err != nil && !os.IsNotExist(err) {
 		return nil, err
+	}
+	if err := s.read(filepath.Join(dir, "speeds.json"), &s.speeds); err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if s.speeds == nil {
+		s.speeds = map[string]model.SpeedResult{}
 	}
 	if err := s.ensureTemplate(); err != nil {
 		return nil, err
@@ -371,6 +394,33 @@ func (s *Store) SetNodeEnabled(id string, enabled bool) error {
 		}
 	}
 	return ErrNotFound
+}
+
+/* ------------------------------------------------------------ speeds（带宽测速结果） */
+
+// Speeds 返回全部带宽测速结果（按 tag）。
+func (s *Store) Speeds() map[string]model.SpeedResult {
+	s.speedsMu.RLock()
+	defer s.speedsMu.RUnlock()
+	out := make(map[string]model.SpeedResult, len(s.speeds))
+	for k, v := range s.speeds {
+		out[k] = v
+	}
+	return out
+}
+
+// SetSpeed 记录一个节点的最近一次带宽测速结果并落盘。
+func (s *Store) SetSpeed(tag string, bps int64) {
+	s.speedsMu.Lock()
+	s.speeds[tag] = model.SpeedResult{BPS: bps, At: time.Now().Unix()}
+	data, err := json.MarshalIndent(s.speeds, "", "  ")
+	s.speedsMu.Unlock()
+	if err != nil {
+		return
+	}
+	if err := WriteFileAtomic(filepath.Join(s.dir, "speeds.json"), data, 0o600); err != nil {
+		log.Printf("save speeds.json: %v", err)
+	}
 }
 
 /* ------------------------------------------------------------ config */

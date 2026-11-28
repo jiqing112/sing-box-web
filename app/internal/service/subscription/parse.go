@@ -19,12 +19,8 @@ import (
 /* ------------------------------------------------------------ entry */
 
 // Parse 自动识别 Clash YAML / Base64(URI 列表) / sing-box JSON 三种订阅格式。
-// prev 用于在刷新时保留节点的启用状态。
-func Parse(body []byte, subID string, prev []model.Node, reserved map[string]bool) ([]model.Node, error) {
-	prevEnabled := map[string]bool{}
-	for _, n := range prev {
-		prevEnabled[n.ID] = n.Enabled
-	}
+// prev 参数保留以兼容调用方签名（启用状态不再沿用，见循环内说明）。
+func Parse(body []byte, subID string, _prev []model.Node, reserved map[string]bool) ([]model.Node, error) {
 
 	var nodes []model.Node
 	var err error
@@ -63,11 +59,10 @@ func Parse(body []byte, subID string, prev []model.Node, reserved map[string]boo
 		reserved[tag] = true
 		n.Tag = tag
 		n.ID = nodeID(subID, n.Tag, n.Server, n.Port)
-		if v, ok := prevEnabled[n.ID]; ok {
-			n.Enabled = v
-		} else {
-			n.Enabled = true
-		}
+		// 订阅更新 = 一次完整的重新验证周期：全部先启用，随后测速筛掉超时
+		// 节点（auto_disable_timeout 开启时由测速链路自动停用）。上次的手动
+		// 停用状态不再沿用——机场节点质量会变化，以最新一轮测速为准。
+		n.Enabled = true
 		if ob, ok := n.Outbound["tag"]; ok && ob == "" {
 			n.Outbound["tag"] = n.Tag
 		}

@@ -117,6 +117,36 @@ type Settings struct {
 	LastCheckAt   string `json:"last_check_at"`
 	LastCheckOK   bool   `json:"last_check_ok"`
 	LanIf         string `json:"lan_if"`
+
+	/* ---------- 测速与自动选优（内核 urltest 组 + 面板手动测速） ---------- */
+	// 内核 urltest 组的自动测优间隔（分钟）；0 = 旧数据未设置，按 10 分钟处理
+	UrltestIntervalMin int `json:"urltest_interval_min"`
+	// 自动切换容差（ms）：新节点要快这么多才切换，防止来回抖动
+	UrltestTolerance int `json:"urltest_tolerance"`
+	// 连通性测速（延迟）URL；空 = DefaultDelayTestURL
+	DelayTestURL string `json:"delay_test_url"`
+	// 带宽测速下载 URL；空 = DefaultSpeedTestURL
+	SpeedTestURL string `json:"speed_test_url"`
+	// 单节点带宽测速的最长时长（秒）
+	SpeedTimeoutSec int `json:"speed_timeout_sec"`
+	// 延迟超时的节点自动停用；nil = 未设置（视为 true，兼容旧配置）
+	AutoDisableTimeout *bool `json:"auto_disable_timeout,omitempty"`
+	// 自动选优方式：interval（默认）/ failover / speed（带宽优先）
+	AutoSelectMode string `json:"auto_select_mode"`
+	// 首次运行向导已完成（完成后不再弹引导）
+	SetupDone bool `json:"setup_done"`
+}
+
+const (
+	// DefaultDelayTestURL 连通性测速（延迟）URL 缺省值：204 探测，只测连通与 RTT。
+	DefaultDelayTestURL = "https://www.gstatic.com/generate_204"
+	// DefaultSpeedTestURL 带宽测速 URL 缺省值：Cloudflare 下行 10MB，按实际收到字节数算速率。
+	DefaultSpeedTestURL = "https://speed.cloudflare.com/__down?bytes=10485760"
+)
+
+// AutoDisableEnabled 返回「超时自动停用」的生效值：未设置视为开启（兼容旧配置）。
+func (s Settings) AutoDisableEnabled() bool {
+	return s.AutoDisableTimeout == nil || *s.AutoDisableTimeout
 }
 
 func DefaultSettings() Settings {
@@ -130,6 +160,12 @@ func DefaultSettings() Settings {
 		DelayWorkers:  3,
 		TproxyMode:    "redirect",
 	}
+}
+
+// SpeedResult 一个节点的最近一次带宽测速结果。bps < 0 表示测速失败（连不上/超时）。
+type SpeedResult struct {
+	BPS int64 `json:"bps"`
+	At  int64 `json:"at"`
 }
 
 type LogLine struct {

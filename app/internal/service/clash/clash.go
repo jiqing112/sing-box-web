@@ -1,6 +1,7 @@
 package clash
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"singbox-panel/internal/model"
 )
 
 type Client struct {
@@ -23,6 +26,8 @@ type Client struct {
 	// 延迟结果只存内存，按 TTL 过期；进程重启即清零。
 	delays map[string]delayEntry
 	ttl    time.Duration
+	// 连通性测速 URL（面板设置里可改），启动与设置变更时更新。
+	delayURL string
 }
 
 type delayEntry struct {
@@ -41,9 +46,21 @@ func New(controller string) *Client {
 				IdleConnTimeout:     60 * time.Second,
 			},
 		},
-		delays: map[string]delayEntry{},
-		ttl:    5 * time.Minute,
+		delays:   map[string]delayEntry{},
+		ttl:      5 * time.Minute,
+		delayURL: model.DefaultDelayTestURL,
 	}
+}
+
+// SetDelayURL 更新连通性测速 URL（面板设置变更时调用）。
+func (c *Client) SetDelayURL(u string) {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return
+	}
+	c.mu.Lock()
+	c.delayURL = u
+	c.mu.Unlock()
 }
 
 // Addr 返回 Clash API 的 host:port，供反向代理拼接目标地址。
@@ -86,9 +103,12 @@ func (c *Client) getJSON(ctx context.Context, path string, dst any) error {
 
 // Delay 通过 Clash API 测一个节点的延迟。结果写内存缓存并带过期时间。
 func (c *Client) Delay(ctx context.Context, tag string, timeoutMS int) (int, error) {
+	c.mu.Lock()
+	testURL := c.delayURL
+	c.mu.Unlock()
 	q := url.Values{}
 	q.Set("timeout", fmt.Sprint(timeoutMS))
-	q.Set("url", "https://www.gstatic.com/generate_204")
+	q.Set("url", testURL)
 
 	path := "/proxies/" + url.PathEscape(tag) + "/delay?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
@@ -183,6 +203,78 @@ func (c *Client) ProxyNow(ctx context.Context, group string) (string, error) {
 		return "", err
 	}
 	return p.Now, nil
+}
+
+// SelectProxy 把 selector 策略组切到指定成员（带宽测速临时切换出口用）。
+func (c *Client) SelectProxy(ctx context.Context, group, name string) error {
+	body, _ := json.Marshal(map[string]string{"name": name})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
+		c.base+"/proxies/"+url.PathEscape(group), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("content-type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		return fmt.Errorf("select %s→%s: %s", group, name, string(b))
+	}
+	return nil
+}
+
+// SpeedProbe 经指定 HTTP 代理下载测速文件，返回比特率（bps）。
+// 整体超时截断：截断前收到的字节数已足够算速率；一个字节都没收到才算失败。
+func (c *Client) SpeedProbe(ctx context.Context, proxyAddr, testURL string, timeout time.Duration) (int64, error) {
+	// 代理挂在 Transport 上（http.Client 不支持按请求切代理），
+	// 每次测速各建一个短生命周期 client，互不串味。
+	tr := &http.Transport{DisableKeepAlives: true}
+	if proxyAddr != "" {
+		px, err := url.Parse(proxyAddr)
+		if err != nil {
+			return -1, err
+		}
+		tr.Proxy = http.ProxyURL(px)
+	}
+	hc := &http.Client{
+		Transport: tr,
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
+	if err != nil {
+		return -1, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return -1, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return -1, fmt.Errorf("speed %s: %s", testURL, resp.Status)
+	}
+	start := time.Now()
+	buf := make([]byte, 64<<10)
+	var total int64
+	for {
+		n, err := resp.Body.Read(buf)
+		total += int64(n)
+		if err != nil {
+			// 总超时触发时连接被掐断（timeout / EOF），属于预期截断，不算失败
+			break
+		}
+	}
+	elapsed := time.Since(start).Seconds()
+	if elapsed < 0.05 {
+		elapsed = 0.05
+	}
+	if total == 0 {
+		return -1, fmt.Errorf("没有收到任何数据")
+	}
+	return int64(float64(total) * 8 / elapsed), nil
 }
 
 /* ------------------------------------------------------------ websocket */

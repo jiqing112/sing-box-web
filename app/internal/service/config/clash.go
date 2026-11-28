@@ -64,6 +64,13 @@ func RenderClash(tpl map[string]any, nodes []model.Node, opts RenderOpts) ([]byt
 		autoMembers = append(autoMembers, t)
 	}
 	selectMembers := append([]any{"auto", "DIRECT"}, autoMembers...)
+	// 面板接管选路（failover/speed）时内核侧只留 24h 一次的兜底全测（秒）
+	intervalSec := 600
+	if opts.PanelManaged() {
+		intervalSec = 24 * 3600
+	} else if m := opts.URLTestInterval(); m > 0 {
+		intervalSec = m * 60
+	}
 	tpl["proxy-groups"] = []any{
 		map[string]any{
 			"name":    "proxy",
@@ -73,9 +80,9 @@ func RenderClash(tpl map[string]any, nodes []model.Node, opts RenderOpts) ([]byt
 		map[string]any{
 			"name":      "auto",
 			"type":      "url-test",
-			"url":       "https://www.gstatic.com/generate_204",
-			"interval":  600,
-			"tolerance": 50,
+			"url":       opts.DelayURL(),
+			"interval":  intervalSec,
+			"tolerance": opts.URLTestTolerance(),
 			"proxies":   autoMembers,
 		},
 	}

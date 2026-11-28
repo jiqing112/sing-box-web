@@ -34,7 +34,7 @@ import (
 
 // Version 面板版本。前端从 /status 读取，避免页面里再写死一份。
 // 用 var 而不是 const：发布流水线通过 -ldflags "-X ...Version=x.y.z" 注入 tag 版本。
-var Version = "0.9.13"
+var Version = "0.9.14"
 
 const (
 	// applyTimeout 覆盖「校验 + 重启 + 探活」全过程。mihomo 首次校验会下载
@@ -207,7 +207,12 @@ func (s *Server) Router(static http.Handler) http.Handler {
 
 	mux.HandleFunc("GET /api/v1/nodes", s.auth(s.listNodes))
 	mux.HandleFunc("POST /api/v1/nodes/delay", s.auth(s.delayNodes))
+	mux.HandleFunc("POST /api/v1/nodes/speed", s.auth(s.speedNodes))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.auth(s.toggleNode))
+	mux.HandleFunc("GET /api/v1/settings/speedtest", s.auth(s.speedtestGet))
+	mux.HandleFunc("PUT /api/v1/settings/speedtest", s.auth(s.speedtestPut))
+	mux.HandleFunc("POST /api/v1/setup/finish", s.auth(s.setupFinish))
+	mux.HandleFunc("POST /api/v1/setup/complete", s.auth(s.setupComplete))
 
 	mux.HandleFunc("GET /api/v1/config", s.auth(s.getConfig))
 	mux.HandleFunc("POST /api/v1/config/render", s.auth(s.renderConfigHandler))
@@ -355,10 +360,13 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 		"needs_setup":    needsSetup(set),
 		"username":       set.Username,
 		"login_disabled": set.LoginDisabled,
+		"setup_done":     set.SetupDone,
+		"first_run":      s.firstRun(set),
 	})
 }
 
 // authSetup 首次账户设置：只在「还没有任何凭据」时可用。设置完成后即成为常规登录态。
+// body 里带 skip=true 表示「不设置密码」：登录保持关闭，面板免密访问。
 func (s *Server) authSetup(w http.ResponseWriter, r *http.Request) {
 	if !needsSetup(s.store.Settings()) {
 		writeErr(w, 400, "already_setup", "面板已完成初始化，请直接登录或在设置里修改")
@@ -367,9 +375,21 @@ func (s *Server) authSetup(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		Skip     bool   `json:"skip"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 		writeErr(w, 400, "bad_request", "无法解析请求体")
+		return
+	}
+	if in.Skip {
+		set := s.store.Settings()
+		set.LoginDisabled = true
+		if err := s.store.SaveSettings(set); err != nil {
+			writeErr(w, 500, "save_failed", err.Error())
+			return
+		}
+		log.Printf("首次设置选择了免密访问：面板登录保持关闭")
+		writeJSON(w, 200, map[string]any{"ok": true, "skipped": true})
 		return
 	}
 	in.Username = strings.TrimSpace(in.Username)
@@ -804,6 +824,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"delay_ttl":      set.DelayTTL,
 		"tproxy":         s.store.Settings().TproxyMode,
 		"subs":           len(s.store.Subscriptions()),
+		// 未过期的延迟缓存：后台（订阅更新测速/选路监控）跑完后前端轮询
+		// 这里就能立即看到，不必等用户手动测速
+		"delays":         s.clash.DelaysJSON(),
 		"last_check":     last.Output,
 		"last_check_ok":  last.OK,
 		"last_check_at":  set.LastCheckAt,
@@ -990,6 +1013,8 @@ func (s *Server) createSub(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "save_failed", err.Error())
 		return
 	}
+	// 新订阅入库：后台补一轮「重新下发配置 → 测速」（核心未运行时自动跳过）
+	s.spawnReapplyAndTest(sub)
 	writeJSON(w, 200, map[string]any{"subscription": sub, "nodes": len(nodes)})
 }
 
@@ -1090,6 +1115,7 @@ func (s *Server) refreshOne(ctx context.Context, sub model.Subscription) (int, e
 			sub.Expire = info.Expire
 		}
 		_ = s.store.UpsertSubscription(sub)
+		s.spawnReapplyAndTest(sub)
 		return len(prev), nil
 	}
 	if err := s.store.SaveNodes(sub.ID, nodes); err != nil {
@@ -1104,6 +1130,7 @@ func (s *Server) refreshOne(ctx context.Context, sub model.Subscription) (int, e
 		sub.Expire = info.Expire
 	}
 	_ = s.store.UpsertSubscription(sub)
+	s.spawnReapplyAndTest(sub)
 	return len(nodes), nil
 }
 
@@ -1156,15 +1183,20 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"nodes":   nodes,
 		"delays":  s.clash.DelaysJSON(),
+		"speeds":  s.store.Speeds(),
 		"running": s.sup.Running(),
 	})
 }
 
 // delayNodes 并发测速。worker 数由 settings.DelayWorkers 控制（上限 16），
 // 用固定 worker 池而不是「每个 tag 一个 goroutine」，避免大订阅瞬间起上千协程。
+// 默认吃 5 分钟 TTL 缓存：页面刷新、切页回来、脚本轮询都不该重新打一遍节点；
+// 显式传 refresh=true（前端「强制重测」勾选框）才全部重测。
+// 延迟超时的节点按「超时自动停用」设置自动停用（只对本次实测生效）。
 func (s *Server) delayNodes(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Tags []string `json:"tags"`
+		Tags    []string `json:"tags"`
+		Refresh bool     `json:"refresh"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in)
 	if !s.sup.Running() {
@@ -1177,45 +1209,80 @@ func (s *Server) delayNodes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "no_tags", err.Error())
 		return
 	}
-	workers := s.store.Settings().DelayWorkers
-	if workers <= 0 {
-		workers = 3
+
+	var cached, todo []tagDelay
+	if in.Refresh {
+		for _, t := range tags {
+			todo = append(todo, tagDelay{Tag: t})
+		}
+	} else {
+		delays := s.clash.Delays()
+		for _, t := range tags {
+			if d, ok := delays[t]; ok {
+				cached = append(cached, tagDelay{Tag: t, MS: d.MS})
+			} else {
+				todo = append(todo, tagDelay{Tag: t})
+			}
+		}
 	}
-	if workers > 16 {
-		workers = 16
+	measured := s.measureDelays(r.Context(), tagTags(todo))
+	merged := map[string]int{}
+	for _, m := range measured {
+		merged[m.Tag] = m.MS
 	}
-	if workers > len(tags) {
-		workers = len(tags)
+	for _, c := range cached {
+		if _, ok := merged[c.Tag]; !ok {
+			merged[c.Tag] = c.MS
+		}
+	}
+	results := make([]tagDelay, 0, len(tags))
+	for _, t := range tags {
+		ms := -1
+		if v, ok := merged[t]; ok {
+			ms = v
+		}
+		results = append(results, tagDelay{Tag: t, MS: ms})
 	}
 
-	type result struct {
-		Tag string `json:"tag"`
-		MS  int    `json:"ms"`
-	}
-	results := make([]result, len(tags))
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-				ms, err := s.clash.Delay(ctx, tags[idx], 5000)
-				cancel()
-				if err != nil {
-					ms = -1
-				}
-				results[idx] = result{Tag: tags[idx], MS: ms}
+	// 超时自动停用：只对本次实测超时（非缓存）的节点生效，
+	// 避免缓存里的历史失败反复触发。停用只改节点库，下次生成配置时生效。
+	disabled := []string{}
+	if s.store.Settings().AutoDisableEnabled() {
+		all := s.store.AllNodes()
+		for _, m := range measured {
+			if m.MS >= 0 {
+				continue
 			}
-		}()
+			for _, n := range all {
+				if n.Tag == m.Tag && n.Enabled {
+					if err := s.store.SetNodeEnabled(n.ID, false); err == nil {
+						disabled = append(disabled, m.Tag)
+					}
+					break
+				}
+			}
+		}
+		if len(disabled) > 0 {
+			log.Printf("测速超时自动停用 %d 个节点: %s", len(disabled), strings.Join(disabled, ", "))
+		}
 	}
-	for i := range tags {
-		jobs <- i
+
+	writeJSON(w, 200, map[string]any{
+		"results":  results,
+		"delays":   s.clash.DelaysJSON(),
+		"measured": len(measured),
+		"cached":   len(cached),
+		"disabled": disabled,
+	})
+}
+
+// tagTags 把 tagDelay 列表还原成 tag 列表（todo 侧只有 Tag 有值）。
+func tagTags(list []tagDelay) []string {
+	out := make([]string, 0, len(list))
+	for _, t := range list {
+		out = append(out, t.Tag)
 	}
-	close(jobs)
-	wg.Wait()
-	writeJSON(w, 200, map[string]any{"results": results, "delays": s.clash.DelaysJSON()})
+	return out
 }
 
 // normalizeDelayTags 去空白、去重并按上限截断；空列表时取全部启用节点。

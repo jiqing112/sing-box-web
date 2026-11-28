@@ -48,26 +48,69 @@ type RenderOpts struct {
 	// ClashAddr 是面板要连的 Clash API 地址，两个内核都渲染进配置里，
 	// 保证「面板连的地址」与「内核监听的地址」永远一致。
 	ClashAddr string
+
+	// urltest 自动选优：间隔（分钟）/ 容差（ms）/ 连通性测速 URL
+	UrltestIntervalMin int
+	UrltestTolerance   int
+	DelayTestURL       string
+	// PanelManaged 选路的模式：interval（默认，内核定时全量测优）；
+	// failover / speed（带宽优先）= 面板接管选路，内核侧只留 24h 兜底全测
+	AutoSelectMode string
 }
 
 // FromSettings 把面板设置映射成渲染选项。
 // 集中一处拼装，避免以后新增字段时漏掉某个调用点（曾经有 5 处重复构造）。
 func FromSettings(set model.Settings, dataDir string) RenderOpts {
 	return RenderOpts{
-		Engine:      engine.Normalize(set.Engine),
-		DataDir:     dataDir,
-		LanProxy:    set.LanProxy,
-		SocksPort:   set.LanSocksPort,
-		HTTPPort:    set.LanHTTPPort,
-		User:        set.LanUser,
-		Pass:        set.LanPass,
-		TunEnabled:  set.TunEnabled,
-		RoutingMode: set.RoutingMode,
-		MixedPort:   set.MixedPort,
-		MixedListen: set.MixedListen,
-		TproxyPort:  set.TproxyPort,
-		ClashAddr:   set.ClashAddr,
+		Engine:             engine.Normalize(set.Engine),
+		DataDir:            dataDir,
+		LanProxy:           set.LanProxy,
+		SocksPort:          set.LanSocksPort,
+		HTTPPort:           set.LanHTTPPort,
+		User:               set.LanUser,
+		Pass:               set.LanPass,
+		TunEnabled:         set.TunEnabled,
+		RoutingMode:        set.RoutingMode,
+		MixedPort:          set.MixedPort,
+		MixedListen:        set.MixedListen,
+		TproxyPort:         set.TproxyPort,
+		ClashAddr:          set.ClashAddr,
+		UrltestIntervalMin: set.UrltestIntervalMin,
+		UrltestTolerance:   set.UrltestTolerance,
+		DelayTestURL:       set.DelayTestURL,
+		AutoSelectMode:     set.AutoSelectMode,
 	}
+}
+
+// PanelManaged 面板接管选路的模式（failover / speed）：内核侧几乎不做定时
+// 全量测速，由面板负责保活探测与切换（延迟最低 or 带宽最高）。
+func (o RenderOpts) PanelManaged() bool {
+	return o.AutoSelectMode == "failover" || o.AutoSelectMode == "speed"
+}
+
+// URLTestInterval 返回 urltest 自动选优间隔（分钟），非法值回落 10。
+func (o RenderOpts) URLTestInterval() int {
+	if o.UrltestIntervalMin > 0 {
+		return o.UrltestIntervalMin
+	}
+	return 10
+}
+
+// URLTestTolerance 返回 urltest 切换容差（ms），非法值回落 50。
+func (o RenderOpts) URLTestTolerance() int {
+	if o.UrltestTolerance > 0 {
+		return o.UrltestTolerance
+	}
+	return 50
+}
+
+// DelayURL 返回连通性测速 URL，空值回落 gstatic generate_204。
+func (o RenderOpts) DelayURL() string {
+	u := strings.TrimSpace(o.DelayTestURL)
+	if u == "" {
+		return model.DefaultDelayTestURL
+	}
+	return u
 }
 
 // DefaultClashAddr 是内核 Clash API 的默认监听地址。
@@ -172,13 +215,30 @@ func renderSingBox(tpl map[string]any, nodes []model.Node, opts RenderOpts) ([]b
 		"outbounds": append([]string{"auto", "direct"}, tags...),
 		"default":   "auto",
 	})
+	// 面板接管选路（failover/speed）时内核侧只留 24h 一次的兜底全测
+	interval := "24h"
+	idleTimeout := ""
+	if !opts.PanelManaged() {
+		m := opts.URLTestInterval()
+		interval = fmt.Sprintf("%dm", m)
+		// sing-box 1.14 校验 urltest 的 interval ≤ idle_timeout（内核默认 30m）：
+		// 间隔超过 30 分钟时必须同步放大 idle_timeout，否则核心启动即 FATAL。
+		if m > 30 {
+			idleTimeout = interval
+		}
+	} else {
+		idleTimeout = interval
+	}
 	group := map[string]any{
 		"type":      "urltest",
 		"tag":       "auto",
 		"outbounds": tags,
-		"url":       "https://www.gstatic.com/generate_204",
-		"interval":  "10m",
-		"tolerance": 50,
+		"url":       opts.DelayURL(),
+		"interval":  interval,
+		"tolerance": opts.URLTestTolerance(),
+	}
+	if idleTimeout != "" {
+		group["idle_timeout"] = idleTimeout
 	}
 	outbounds = append(outbounds, group)
 

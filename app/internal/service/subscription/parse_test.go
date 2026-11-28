@@ -24,7 +24,9 @@ func TestParseURIListReservedTags(t *testing.T) {
 	}
 }
 
-func TestParseKeepsPreviousEnabledState(t *testing.T) {
+func TestParseReEnablesAllNodes(t *testing.T) {
+	// 订阅更新 = 一次完整的重新验证周期：无论上次是什么状态，重新解析后
+	// 一律启用，随后由测速链路筛掉超时节点（auto_disable_timeout）。
 	body := []byte("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls#NodeA\n")
 	first, err := Parse(body, "s1", nil, nil)
 	if err != nil {
@@ -39,8 +41,8 @@ func TestParseKeepsPreviousEnabledState(t *testing.T) {
 	if second[0].ID != first[0].ID {
 		t.Fatalf("id changed: %q -> %q", first[0].ID, second[0].ID)
 	}
-	if second[0].Enabled {
-		t.Fatal("disabled state was not preserved")
+	if !second[0].Enabled {
+		t.Fatal("nodes must be re-enabled after subscription refresh")
 	}
 }
 

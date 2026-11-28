@@ -161,6 +161,7 @@ func main() {
 
 	cl := clash.New(settings.ClashAddr)
 	cl.SetTTL(time.Duration(settings.DelayTTL) * time.Second)
+	cl.SetDelayURL(settings.DelayTestURL)
 
 	tp := tproxy.New(defaultNftPath(), filepath.Join(*dataDir, "tproxy.nft"), settings.TproxyPort)
 	srv := api.New(st, sup, cl, bins, *token, tp)
@@ -270,6 +271,7 @@ func main() {
 	}
 
 	go srv.StartScheduler(context.Background())
+	go srv.StartSelectionMonitor(context.Background())
 
 	lm, err := newListenManager(listenAddr, srv.Router(web.Handler()))
 	if err != nil {
